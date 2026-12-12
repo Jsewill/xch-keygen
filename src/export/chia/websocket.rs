@@ -1,50 +1,73 @@
-use std::net::TcpStream;
-use std::str::FromStr;
-use std::time::Duration;
+use std::error::Error;
 
-use native_tls::TlsConnector;
-use serde::Serialize;
-use tungstenite::{http::Uri, stream::MaybeTlsStream};
+use tungstenite::Message;
 
-use crate::chia_rpc::daemon::ResponseData;
+use super::ssl;
+use crate::chia_rpc::daemon::add_key::{Command, Response};
+use crate::chia_rpc::websocket::Request;
 
-pub fn connect_daemon(tlsconn: &TlsConnector) -> (tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, String) {
-    let uri = Uri::from_str("wss://localhost:55400/").unwrap();
-    let host = uri.host().unwrap().to_string();
-    let port = uri.port().unwrap().to_string();
-    
-    let tcps = TcpStream::connect(format!("{}:{}", host, port)).expect("Couldn't establish a TCP connection with the chia daemon. Make sure the chia daemon is started.");
-    tcps.set_read_timeout(Some(Duration::from_secs(10))).expect("Couldn't set read timeout on TCP connection.");
-    tcps.set_write_timeout(Some(Duration::from_secs(10))).expect("Couldn't set write timeout on TCP connection.");
-    
-    let tlss = tlsconn.connect(&host, tcps).expect("Couldn't establish TLS connection with the chia daemon. Make sure the daemon ssl certificates are present in the chia data directory.");
-    let tlss = MaybeTlsStream::NativeTls(tlss);
-    
-    let req = tungstenite::handshake::client::Request::builder()
-        .uri(uri.to_string())
-        .header("Host", uri.host().unwrap())
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
-        .header("Sec-WebSocket-Version", "13")
-        .body(()).expect("Couldn't build websocket handshake request for chia daemon.");
-    
-    let (ws_stream, resp) = tungstenite::client(req, tlss).expect("Couldn't complete websocket handshake with chia daemon.");
-    
-    (ws_stream, resp.status().to_string())
+pub fn send_add_key(req: &Request<Command>) -> Result<(), Box<dyn Error>> {
+    let stream = ssl::connect("localhost", 55400)?;
+    let (mut socket, _) = tungstenite::client("wss://localhost:55400/", stream)?;
+    socket.send(Message::text(serde_json::to_string(req)?))?;
+
+    loop {
+        match socket.read()? {
+            Message::Text(text) => return parse_add_key_response(&text),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(_) => {
+                return Err("Chia daemon closed the connection without a response.".into());
+            }
+            _ => return Err("Unexpected message from the Chia daemon.".into()),
+        }
+    }
 }
 
-pub fn send_add_key<T: Serialize>(ws_stream: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, req: &T) -> Result<bool, String> {
-    let reqjson = serde_json::to_string(req).expect("Couldn't serialize chia daemon websocket request.");
-    ws_stream.send(tungstenite::Message::Text(reqjson.into())).expect("Couldn't make the websocket request to the chia daemon.");
-    
-    if let Ok(msg) = ws_stream.read() {
-        let respjson: ResponseData = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-        if !respjson.success {
-            return Err(respjson.error.unwrap_or("No error was provided.".to_string()));
+fn parse_add_key_response(text: &str) -> Result<(), Box<dyn Error>> {
+    let response: Response = serde_json::from_str(text)?;
+    if !response.ack || response.command != "add_key" {
+        return Err("Expected an add_key response from the Chia daemon.".into());
+    }
+    if !response.data.success {
+        return Err(response
+            .data
+            .error
+            .unwrap_or_else(|| "No error was provided.".to_string())
+            .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_add_key_response;
+    use serde_json::json;
+
+    #[test]
+    fn reads_add_key_result_from_response_data() {
+        let mut reply = json!({
+            "ack": true,
+            "command": "add_key",
+            "request_id": "",
+            "origin": "daemon",
+            "destination": "xch-keygen",
+            "data": {"success": true, "fingerprint": 3781984839u32}
+        });
+        parse_add_key_response(&reply.to_string()).unwrap();
+
+        reply["data"] = json!({"success": false, "error": "keyring is locked"});
+        let error = parse_add_key_response(&reply.to_string()).unwrap_err();
+        assert_eq!(error.to_string(), "keyring is locked");
+
+        reply["command"] = json!("ping");
+        reply["data"] = json!({"success": true});
+        assert!(parse_add_key_response(&reply.to_string()).is_err());
+    }
+
+    #[test]
+    fn malformed_responses_return_errors() {
+        for reply in ["", "not json", r#"{"success":true}"#] {
+            assert!(parse_add_key_response(reply).is_err());
         }
-        Ok(true)
-    } else {
-        Err("No response from chia daemon.".to_string())
     }
 }

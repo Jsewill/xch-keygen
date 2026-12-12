@@ -1,32 +1,44 @@
-use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
+use std::error::Error;
+use std::fs;
+use std::net::TcpStream;
+use std::time::Duration;
 
-use native_tls::Identity;
-use native_tls::TlsConnector;
+use native_tls::{Certificate, Identity, TlsConnector, TlsStream};
 
-pub fn load_ssl_certs() -> (Vec<u8>, Vec<u8>) {
-    let homepbuf: PathBuf = dirs::home_dir().expect("Couldn't get path to the user's home directory.");
-    let nodepbuf: PathBuf = homepbuf.join(".chia/mainnet/config/ssl/daemon");
-    let crtpbuf: PathBuf = nodepbuf.join("private_daemon.crt");
-    let keypbuf: PathBuf = nodepbuf.join("private_daemon.key");
-    
-    let mut crtbuf = Vec::new();
-    let mut keybuf = Vec::new();
-    
-    File::open(&crtpbuf).expect(&format!("Couldn't open chia SSL certificate file: {}", crtpbuf.display()))
-        .read_to_end(&mut crtbuf).expect(&format!("Couldn't read from chia SSL certificate file: {}", crtpbuf.display()));
-    File::open(&keypbuf).expect(&format!("Couldn't open chia SSL key file: {}", keypbuf.display()))
-        .read_to_end(&mut keybuf).expect(&format!("Couldn't read from chia SSL key file: {}", keypbuf.display()));
-    
-    (crtbuf, keybuf)
+fn load_ssl_certs() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dir = dirs::home_dir()
+        .ok_or("Couldn't get path to the user's home directory.")?
+        .join(".chia/mainnet/config/ssl/daemon");
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))
+    };
+
+    Ok((read("private_daemon.crt")?, read("private_daemon.key")?))
 }
 
-pub fn build_tls_connector(crtbuf: &[u8], keybuf: &[u8]) -> TlsConnector {
-    let ident = Identity::from_pkcs8(crtbuf, keybuf).expect("Couldn't produce an identity from the chia SSL certificate pair.");
-    TlsConnector::builder()
-        .identity(ident)
+pub fn connect(host: &str, port: u16) -> Result<TlsStream<TcpStream>, Box<dyn Error>> {
+    let (crt, key) = load_ssl_certs()?;
+    let identity = Identity::from_pkcs8(&crt, &key)?;
+    let expected = Certificate::from_pem(&crt)?;
+    // Chia's private certificate isn't issued for localhost. Pin the daemon's
+    // certificate below before allowing any WebSocket traffic.
+    let connector = TlsConnector::builder()
+        .identity(identity)
         .danger_accept_invalid_certs(true)
-        .build()
-        .expect("Failed to build chia rpc websocket request")
+        .build()?;
+
+    let tcp = TcpStream::connect((host, port))
+        .map_err(|e| format!("Couldn't connect to the Chia daemon: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let stream = connector.connect(host, tcp)?;
+    let peer = stream
+        .peer_certificate()?
+        .ok_or("Missing Chia daemon certificate.")?;
+    if peer.to_der()? != expected.to_der()? {
+        return Err("Chia daemon certificate does not match private_daemon.crt.".into());
+    }
+    Ok(stream)
 }

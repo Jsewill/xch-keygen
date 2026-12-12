@@ -1,5 +1,5 @@
-use serde::{Serialize, Deserialize};
 use crate::chia_rpc::daemon::ResponseData;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub struct Command {
