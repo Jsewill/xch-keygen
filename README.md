@@ -67,8 +67,11 @@ Chia exports check that the daemon presents the certificate in
 `~/.chia/mainnet/config/ssl/daemon/private_daemon.crt`. The Sage client
 does not verify the server certificate. Only use Sage hot exports with a trusted local service.
 
-Sage derives every index from zero through the highest selected index. Large
-offsets can make the import slow, and Sage cannot include index `4294967295`.
+Sage derives unhardened addresses for public keys. With `--export-hot`, it also
+derives hardened addresses. Sage 0.13.1 accepts 12- or 24-word mnemonics.
+In both modes, Sage derives every index from zero through the highest selected
+index. Large offsets can make the import slow, and Sage cannot include index
+`4294967295`.
 
 Export the public key to Sage with a fingerprint-derived label.
 
@@ -117,7 +120,8 @@ done
 
 ## Building From Source
 
-First, install rust (https://www.rust-lang.org/tools/install).
+Install [stable Rust](https://www.rust-lang.org/tools/install) and a C/C++ toolchain
+with C++20 support. The locked dependencies require at least Rust 1.90.
 
 ```shell
 git clone https://github.com/Jsewill/xch-keygen.git

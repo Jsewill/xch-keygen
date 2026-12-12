@@ -60,7 +60,7 @@ fn random_indices_are_sorted_unique_and_in_range() {
         let indices = address_indices(&["-a", "3", "-o", "379", "-r", "-m", max]);
         assert_eq!(indices.len(), 3);
         assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        assert!(indices[0] >= 379 && indices[2] < max.parse().unwrap());
+        assert!(indices[0] >= 379 && indices[2] < max.parse::<u32>().unwrap());
     }
 }
 
